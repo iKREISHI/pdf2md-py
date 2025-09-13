@@ -7,11 +7,32 @@ import re
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict
 
-try:
-    import fitz  # PyMuPDF
-except Exception as e:
-    print("Не удалось импортировать PyMuPDF (fitz). Установите пакет:\n  pip install 'pymupdf>=1.25.0'", file=sys.stderr)
-    raise
+# --- УСТОЙЧИВЫЙ ИМПОРТ PyMuPDF ---
+def _import_fitz():
+    """
+    Возвращает корректный модуль fitz.
+    Приоритет: нормальный fitz (с атрибутом open) -> pymupdf as fitz.
+    Если импортируется «пустой» namespace fitz, пробуем pymupdf.
+    """
+    try:
+        import fitz as _f
+        if getattr(_f, "open", None):
+            return _f
+        # Попался поддельный/пустой fitz — пробуем pymupdf
+    except Exception:
+        _f = None
+    try:
+        import pymupdf as _pf
+        return _pf
+    except Exception as e:
+        print(
+            "PyMuPDF не найден. Исправление:\n"
+            "  uv pip uninstall -y fitz\n"
+            "  uv pip install --no-cache-dir --upgrade pymupdf\n",
+            file=sys.stderr
+        )
+        raise
+fitz = _import_fitz()
 
 BULLET_CHARS = {"•", "◦", "▪", "‣", "–", "—", "-", "∙"}
 NUMERIC_LIST_RE = re.compile(r"^\s*(\d+|[ivx]+|[IVX]+)[\.\)]\s+")
@@ -38,7 +59,6 @@ def sanitize_filename(name: str) -> str:
     return name.strip() or "file"
 
 def parse_page_ranges(pages_arg: Optional[str], page_count: int) -> List[int]:
-    """Вернёт список индексов страниц (0-based) согласно строке диапазонов."""
     if not pages_arg:
         return list(range(page_count))
     pages = set()
@@ -60,11 +80,9 @@ def parse_page_ranges(pages_arg: Optional[str], page_count: int) -> List[int]:
                     pages.add(p - 1)
             except ValueError:
                 pass
-    ordered = sorted(pages)
-    return ordered
+    return sorted(pages)
 
 def gather_font_stats(doc: "fitz.Document", pages_idx: List[int], verbose: bool) -> Dict[str, float]:
-    """Собирает статистику размеров шрифтов (для эвристики заголовков)."""
     sizes = []
     for pi in pages_idx:
         page = doc.load_page(pi)
@@ -78,9 +96,7 @@ def gather_font_stats(doc: "fitz.Document", pages_idx: List[int], verbose: bool)
                     if sz > 0:
                         sizes.append(sz)
     if not sizes:
-        # fallback
         return {"median": 10.0, "max": 12.0}
-
     sizes_sorted = sorted(sizes)
     n = len(sizes_sorted)
     median = sizes_sorted[n // 2] if n % 2 == 1 else 0.5 * (sizes_sorted[n // 2 - 1] + sizes_sorted[n // 2])
@@ -90,11 +106,6 @@ def gather_font_stats(doc: "fitz.Document", pages_idx: List[int], verbose: bool)
     return stats
 
 def heading_level_for_size(size: float, median: float, max_sz: float) -> int:
-    """
-    Простая эвристика:
-    - очень крупный текст ~ H1
-    - крупнее среднего ~ H2/H3
-    """
     if size >= max_sz * 0.97 and size > median * 1.6:
         return 1
     if size >= median * 1.8:
@@ -109,10 +120,6 @@ def normalize_spaces(s: str) -> str:
     return WHITESPACE_RE.sub(" ", s).strip()
 
 def maybe_merge_hyphen(prev: str, cur: str) -> Tuple[str, bool]:
-    """
-    Если предыдущая строка оканчивалась переносом по дефису, склеиваем с текущей.
-    Пример: "инфор-\nмация" -> "информация"
-    """
     if prev.endswith("-"):
         return prev[:-1] + cur.lstrip(), True
     return prev, False
@@ -122,7 +129,6 @@ def is_bullet_line(text: str) -> bool:
     if not stripped:
         return False
     if stripped[0] in BULLET_CHARS:
-        # Убираем случаи длинного тире, когда это не пункт списка (эвристика)
         if stripped.startswith("— ") or stripped.startswith("– "):
             return False
         return True
@@ -131,13 +137,10 @@ def is_bullet_line(text: str) -> bool:
     return False
 
 def wrap_style(text: str, span: dict) -> str:
-    """Жирный/курсив на основе флагов PyMuPDF."""
     flags = int(span.get("flags", 0))
     is_bold = bool(flags & 2)
     is_italic = bool(flags & 1)
-    t = text
-    # Экранируем markdown-символы в тексте, но аккуратно
-    t = t.replace("*", "\\*").replace("_", "\\_").replace("`", "\\`")
+    t = text.replace("*", "\\*").replace("_", "\\_").replace("`", "\\`")
     if is_bold and is_italic:
         return "***" + t + "***"
     if is_bold:
@@ -167,10 +170,6 @@ def extract_images_from_page(doc: "fitz.Document", page: "fitz.Page", out_dir: P
     return md_paths
 
 def lines_from_page_dict(page_dict: dict) -> List[Tuple[dict, List[dict]]]:
-    """
-    Возвращает список кортежей (line_meta, spans) для text-block'ов.
-    Позволяет пройтись по линиям, не теряя спаны и их стили.
-    """
     result = []
     for block in page_dict.get("blocks", []):
         if block.get("type", 0) != 0:
@@ -192,7 +191,6 @@ def convert_page_to_markdown(page: "fitz.Page", font_stats: Dict[str, float], ve
     page_lines = lines_from_page_dict(pd)
 
     for line_meta, spans in page_lines:
-        # Собираем текст строки из спанов с учётом стилей
         raw_parts = []
         max_span_size = 0.0
         for sp in spans:
@@ -204,18 +202,15 @@ def convert_page_to_markdown(page: "fitz.Page", font_stats: Dict[str, float], ve
 
         raw_text = normalize_spaces("".join(raw_parts))
         if not raw_text:
-            # Пустая строка — завершить параграф.
             if current_paragraph:
                 md_lines.append(current_paragraph)
                 current_paragraph = ""
             last_was_list = False
-            md_lines.append("")  # пустая строка для разделения абзацев
+            md_lines.append("")
             continue
 
-        # Проверка на заголовок
         h_level = heading_level_for_size(max_span_size, median, max_sz)
         if h_level > 0 and len(raw_text) <= 140:
-            # завершить абзац перед заголовком
             if current_paragraph:
                 md_lines.append(current_paragraph)
                 current_paragraph = ""
@@ -223,54 +218,38 @@ def convert_page_to_markdown(page: "fitz.Page", font_stats: Dict[str, float], ve
             md_lines.append(("#" * h_level) + " " + raw_text)
             continue
 
-        # Определение списков
         if is_bullet_line(raw_text):
             if current_paragraph:
                 md_lines.append(current_paragraph)
                 current_paragraph = ""
             last_was_list = True
-            # Нормализация маркера
             stripped = raw_text.lstrip()
             if NUMERIC_LIST_RE.match(stripped):
-                # Нумерованный
                 md_lines.append("1. " + NUMERIC_LIST_RE.sub("", stripped, count=1))
             else:
-                # Буллет
-                # Срезаем ведущий символ-маркер
                 md_lines.append("- " + stripped[1:].lstrip())
             continue
 
-        # Обычная строка — накапливаем в параграф
         if current_paragraph:
-            # Попробовать склеить перенос по дефису
             merged, did = maybe_merge_hyphen(current_paragraph.rstrip(), raw_text)
             if did:
                 current_paragraph = merged
             else:
-                # Если предыдущей строкой был список — закрываем список и начинаем абзац
                 if last_was_list:
                     md_lines.append("")
                     last_was_list = False
-                # Иначе просто добавляем пробел для продолжения абзаца
                 current_paragraph = current_paragraph + " " + raw_text
         else:
             current_paragraph = raw_text
 
-    # Финальный слив буфера абзаца
     if current_paragraph:
         md_lines.append(current_paragraph)
 
-    # Удаляем двойные пробелы в конце строк
-    cleaned = []
-    for ln in md_lines:
-        cleaned.append(ln.rstrip())
-    # Сжимаем избыточные пустые строки
+    cleaned = [ln.rstrip() for ln in md_lines]
     result = []
-    skip_next_blank = False
-    for i, ln in enumerate(cleaned):
+    for ln in cleaned:
         if ln == "":
             if result and result[-1] == "":
-                # пропустить повторный пустой
                 continue
         result.append(ln)
     return "\n".join(result).strip() + "\n"
@@ -297,7 +276,6 @@ def convert_pdf_to_markdown(
     doc = fitz.open(pdf_path.as_posix())
     try:
         page_idxs = parse_page_ranges(pages_arg, page_count=len(doc))
-        # Статистика шрифтов по выбранным страницам
         font_stats = gather_font_stats(doc, page_idxs, verbose)
         all_md_parts: List[str] = []
 
@@ -310,7 +288,6 @@ def convert_pdf_to_markdown(
             if export_images:
                 md_imgs = extract_images_from_page(doc, page, images_dir, idx + 1, verbose)
                 if md_imgs:
-                    # Добавим секцию картинок этой страницы
                     all_md_parts.append(f"\n**Изображения страницы {idx + 1}:**\n")
                     for p in md_imgs:
                         rel = os.path.relpath(p, start=output_md.parent)
@@ -319,7 +296,6 @@ def convert_pdf_to_markdown(
         final_md = "\n\n".join(all_md_parts).strip() + "\n"
         with open(output_md, "w", encoding="utf-8") as f:
             f.write(final_md)
-
         log(f"[done] {pdf_path} -> {output_md}", verbose)
         return output_md
     finally:
